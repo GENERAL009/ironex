@@ -1,0 +1,50 @@
+services:
+
+  # ─── Main frontend — Next.js (port 3000) ─────────────────────────────────────
+  main:
+    build:
+      context: ./main
+      target: dev
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=development
+      - BACKEND_URL=http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    develop:
+      watch:
+        # src o'zgarsa → containga sync qil (Next.js HMR o'zi qayta yuklaydi)
+        - path: ./main/src
+          action: sync
+          target: /app/src
+        # config o'zgarsa → sync + restart
+        - path: ./main/next.config.ts
+          action: sync+restart
+          target: /app/next.config.ts
+        # paket qo'shilsa → qayta build
+        - path: ./main/package.json
+          action: rebuild
+
+  # ─── Admin frontend — Next.js (port 3001) ────────────────────────────────────
+  admin:
+    build:
+      context: ./admin
+      target: dev
+    ports:
+      - "3001:3001"
+    environment:
+      - NODE_ENV=development
+      - BACKEND_URL=http://host.docker.internal:8000
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    develop:
+      watch:
+        - path: ./admin/src
+          action: sync
+          target: /app/src
+        - path: ./admin/next.config.ts
+          action: sync+restart
+          target: /app/next.config.ts
+        - path: ./admin/package.json
+          action: rebuild

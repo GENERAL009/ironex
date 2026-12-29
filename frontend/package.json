@@ -1,0 +1,15 @@
+{
+  "name": "ironex-frontend",
+  "private": true,
+  "version": "0.0.1",
+  "scripts": {
+    "dev:main":   "pnpm --filter @figma/my-make-file dev",
+    "dev:admin":  "pnpm --filter ironex-admin dev",
+    "build:main": "pnpm --filter @figma/my-make-file build",
+    "build:admin":"pnpm --filter ironex-admin build",
+    "build":      "pnpm build:main && pnpm build:admin"
+  },
+  "devDependencies": {
+    "pnpm": ">=9"
+  }
+}

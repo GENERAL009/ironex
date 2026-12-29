@@ -1,0 +1,87 @@
+networks:
+  ironx-net:
+    driver: bridge
+
+volumes:
+  postgres_data:
+
+services:
+
+  # ─── Database ────────────────────────────────────────────────────────────────
+  db:
+    container_name: ironx-db
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - ironx-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ─── pgAdmin ─────────────────────────────────────────────────────────────────
+  pgadmin:
+    container_name: ironx-pgadmin
+    image: dpage/pgadmin4
+    restart: unless-stopped
+    environment:
+      - PGADMIN_DEFAULT_EMAIL=${PGADMIN_EMAIL}
+      - PGADMIN_DEFAULT_PASSWORD=${PGADMIN_PASSWORD}
+    ports:
+      - "5050:80"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - ironx-net
+
+  # ─── Backend (FastAPI) ───────────────────────────────────────────────────────
+  backend:
+    container_name: ironx-backend
+    build: ./backend
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - ./backend/media:/app/media
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - ironx-net
+
+  # ─── Frontend Main (Next.js) ─────────────────────────────────────────────────
+  main:
+    container_name: ironx-main
+    build:
+      context: ./frontend/main
+      target: prod
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - BACKEND_URL=http://backend:8000
+    depends_on:
+      - backend
+    networks:
+      - ironx-net
+
+  # ─── Frontend Admin (Next.js) ────────────────────────────────────────────────
+  admin:
+    container_name: ironx-admin
+    build:
+      context: ./frontend/admin
+      target: prod
+    restart: unless-stopped
+    environment:
+      - NODE_ENV=production
+      - BACKEND_URL=http://backend:8000
+    depends_on:
+      - backend
+    networks:
+      - ironx-net

@@ -1,0 +1,219 @@
+# ─────────────────────────────────────────────────────────────────────────────
+#  Ironex Backend — GitLab CI/CD
+#  Stages: lint → test → build → deploy
+# ─────────────────────────────────────────────────────────────────────────────
+
+stages:
+  - lint
+  - test
+  - build
+  - deploy
+
+variables:
+  IMAGE: $CI_REGISTRY_IMAGE/backend
+  DOCKER_TLS_CERTDIR: "/certs"
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+
+# pip ni cache lash — keyingi runlar tezroq bo'ladi
+.pip-cache: &pip-cache
+  cache:
+    key: pip-$CI_COMMIT_REF_SLUG
+    paths:
+      - .cache/pip/
+
+# SSH deploy uchun umumiy sozlamalar
+.ssh-setup: &ssh-setup
+  before_script:
+    - apk add --no-cache openssh-client
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - ssh-keyscan -H $DEPLOY_HOST >> ~/.ssh/known_hosts 2>/dev/null
+
+# Faqat backend fayllari o'zgarganda ishga tushadi
+.backend-changes: &backend-changes
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - backend/**/*
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      changes:
+        - backend/**/*
+    - if: $CI_COMMIT_BRANCH == "develop"
+      changes:
+        - backend/**/*
+
+# ─── Lint ────────────────────────────────────────────────────────────────────
+lint:backend:
+  stage: lint
+  image: python:3.12-slim
+  <<: *pip-cache
+  before_script:
+    - pip install ruff
+  script:
+    - cd backend
+    - ruff check app/ --output-format=gitlab
+  <<: *backend-changes
+
+# ─── Test ────────────────────────────────────────────────────────────────────
+test:backend:
+  stage: test
+  image: python:3.12-slim
+  services:
+    - name: postgres:16-alpine
+      alias: db
+  variables:
+    POSTGRES_USER: ironex_test
+    POSTGRES_PASSWORD: ironex_test
+    POSTGRES_DB: ironex_test_db
+    DATABASE_URL: postgresql://ironex_test:ironex_test@db:5432/ironex_test_db
+    SECRET_KEY: ci-test-secret-key-not-for-production
+    ADMIN_EMAIL: test@test.com
+    ADMIN_PASSWORD: Test@123456
+    ADMIN_USERNAME: testadmin
+  <<: *pip-cache
+  before_script:
+    - cd backend
+    - pip install -r requirements.txt pytest pytest-asyncio httpx
+  script:
+    - |
+      if [ -d "tests" ]; then
+        pytest tests/ -v --tb=short --junitxml=report.xml
+      else
+        echo "⚠ tests/ papkasi yo'q — o'tkazib yuborildi"
+      fi
+  artifacts:
+    when: always
+    reports:
+      junit: backend/report.xml
+    expire_in: 7 days
+  <<: *backend-changes
+
+# ─── Build & Push Docker Image ───────────────────────────────────────────────
+build:backend:
+  stage: build
+  image: docker:26
+  services:
+    - docker:26-dind
+  before_script:
+    - docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+  script:
+    - |
+      TAG_SHA="$IMAGE:$CI_COMMIT_SHORT_SHA"
+      TAG_BRANCH="$IMAGE:$CI_COMMIT_REF_SLUG"
+
+      docker build \
+        --cache-from "$IMAGE:latest" \
+        --tag "$TAG_SHA" \
+        --tag "$TAG_BRANCH" \
+        --label "git.sha=$CI_COMMIT_SHA" \
+        --label "git.branch=$CI_COMMIT_REF_NAME" \
+        --label "build.date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        ./backend
+
+      docker push "$TAG_SHA"
+      docker push "$TAG_BRANCH"
+
+      # main branchda latest ham push qilinadi
+      if [ "$CI_COMMIT_BRANCH" = "$CI_DEFAULT_BRANCH" ]; then
+        docker tag "$TAG_SHA" "$IMAGE:latest"
+        docker push "$IMAGE:latest"
+      fi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_BRANCH == "develop"
+
+# ─── Deploy: Staging (develop branch) ────────────────────────────────────────
+deploy:staging:
+  stage: deploy
+  image: alpine:3.19
+  <<: *ssh-setup
+  variables:
+    DEPLOY_HOST: $STAGING_HOST
+  script:
+    - |
+      ssh $STAGING_USER@$STAGING_HOST bash -s << EOF
+        set -e
+        docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+        docker pull $IMAGE:$CI_COMMIT_SHORT_SHA
+
+        docker stop ironex-backend-staging 2>/dev/null || true
+        docker rm   ironex-backend-staging 2>/dev/null || true
+
+        docker run -d \
+          --name ironex-backend-staging \
+          --restart unless-stopped \
+          -p 8001:8000 \
+          --env-file /opt/ironex/staging/.env \
+          -v /opt/ironex/staging/media:/app/media \
+          $IMAGE:$CI_COMMIT_SHORT_SHA
+
+        docker image prune -f
+      EOF
+  environment:
+    name: staging
+    url: http://$STAGING_HOST:8001/docs
+    on_stop: stop:staging
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+
+stop:staging:
+  stage: deploy
+  image: alpine:3.19
+  <<: *ssh-setup
+  variables:
+    DEPLOY_HOST: $STAGING_HOST
+  script:
+    - ssh $STAGING_USER@$STAGING_HOST "docker stop ironex-backend-staging && docker rm ironex-backend-staging"
+  environment:
+    name: staging
+    action: stop
+  when: manual
+  rules:
+    - if: $CI_COMMIT_BRANCH == "develop"
+
+# ─── Deploy: Production (main branch, manual trigger) ────────────────────────
+deploy:production:
+  stage: deploy
+  image: alpine:3.19
+  <<: *ssh-setup
+  variables:
+    DEPLOY_HOST: $PROD_HOST
+  script:
+    - |
+      ssh $PROD_USER@$PROD_HOST bash -s << EOF
+        set -e
+        docker login -u $CI_REGISTRY_USER -p $CI_REGISTRY_PASSWORD $CI_REGISTRY
+        docker pull $IMAGE:$CI_COMMIT_SHORT_SHA
+
+        # Zero-downtime: yangi container ishga tushgach eskisi to'xtatiladi
+        docker run -d \
+          --name ironex-backend-new \
+          --restart unless-stopped \
+          -p 8000:8000 \
+          --env-file /opt/ironex/prod/.env \
+          -v /opt/ironex/prod/media:/app/media \
+          $IMAGE:$CI_COMMIT_SHORT_SHA
+
+        sleep 5
+
+        # Health check
+        if curl -sf http://localhost:8000/health; then
+          docker stop ironex-backend 2>/dev/null || true
+          docker rm   ironex-backend 2>/dev/null || true
+          docker rename ironex-backend-new ironex-backend
+        else
+          docker stop ironex-backend-new
+          docker rm   ironex-backend-new
+          echo "Health check FAILED — rollback"
+          exit 1
+        fi
+
+        docker image prune -f
+      EOF
+  environment:
+    name: production
+    url: http://$PROD_HOST:8000/docs
+  when: manual          # productionga qo'lda bosib yuboriladi
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
